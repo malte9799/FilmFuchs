@@ -37,7 +37,7 @@ class Status {
     this.lines.forEach((line, i) => {
       UI.clearLine();
       const prefix = i === this.lines.length - 1 ? '└' : '│';
-      UI.println(`${UI.SECONDARY}${prefix}${UI.R} ${line}`);
+      UI.println(` ${UI.SECONDARY}${prefix}${UI.R} ${line}`);
     });
   }
 
@@ -158,7 +158,7 @@ export default class UI {
     let lastRenderLines = 0;
 
     const clampWindow = () => {
-      const mid = Math.floor(PAGE / 2);
+      const mid = Math.floor((PAGE / 2)-.5);
       start = cursor - mid;
       if (start < 0) start = 0;
       if (start + PAGE > items.length) start = Math.max(0, items.length - PAGE);
@@ -193,8 +193,10 @@ export default class UI {
         lines++;
       });
 
-      UI.println(hasBelow ? arrow('▼', items.length - (start + PAGE)) : '');
-      lines++;
+      if (hasBelow) {
+        UI.println(arrow('▼', items.length - (start + PAGE)));
+        lines++;
+      }
 
       UI.println();
       lines++;

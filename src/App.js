@@ -63,7 +63,8 @@ class App {
                     continue;
                 }
 
-                const movies = await UI.menu(results, (s) => `${UI.BRIGHT}${s.title}${UI.R} ${UI.DIM}(${s.release_date ?? '?'})${UI.R}`, 'Wähle einen Film:', { multi: true });
+                const year = (s)=> s.release_date.split('-')[0] ?? '?'
+                const movies = await UI.menu(results, (s) => `${UI.BRIGHT}${s.title}${UI.R} ${UI.DIM}(${year(s)})${UI.R}`, 'Wähle einen Film:', { multi: true });
 
                 return { query, movies };
             }
@@ -89,7 +90,8 @@ class App {
                     continue;
                 }
 
-                const [show] = await UI.menu(results, (s) => `${UI.BRIGHT}${s.name}${UI.R} ${UI.DIM}(${s.first_air_date ?? '?'})${UI.R}`, `Wähle eine Serie: ${UI.BOLD}${UI.SECONDARY}${query}`);
+                const year = (s) => s.first_air_date.split('-')[0] ?? '?'
+                const [show] = await UI.menu(results, (s) => `${UI.BRIGHT}${s.name}${UI.R} ${UI.DIM}(${year(s)})${UI.R}`, `Wähle eine Serie: ${UI.BOLD}${UI.SECONDARY}${query}`);
 
                 return { query, show };
             }

@@ -214,7 +214,8 @@ export class MovieScraper {
             }
 
             if (streamLinks.length) {
-              this.status.done(true, '');
+                this.status.done(true, '');
+                UI.moveUp(1);
                 for (const [i, link] of streamLinks.entries()) {
                     const isLast = i === streamLinks.length - 1;
                     UI.println(UI.DIM, isLast ? '└─ ' : '├─ ', UI.R, UI.SECONDARY, link);
