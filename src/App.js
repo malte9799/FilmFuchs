@@ -1,12 +1,7 @@
-import UI from './UI.js';
-import TorService from './TorService.js';
-import TMDB from './TMDB.js';
-import Browser from './Browser.js';
+import UI from './ui.js';
+import TMDB from './tmdb.js';
+import tor from './tor.js';
 import { MovieScraper, TvScraper } from './scraper.js';
-
-/* ---------------------------
-   App
----------------------------- */
 
 class App {
     static banner = `
@@ -15,9 +10,8 @@ class App {
     ╚══════════════════════════════════════╝`;
 
     async run() {
-        UI.println(UI.PRIMARY, App.banner);
-
-        await TorService.init();
+        UI.primary(App.banner);
+        await tor.init();
 
         while (true) {
             const options = [
@@ -25,48 +19,52 @@ class App {
                 { id: 'movie', label: 'Film', site: '  (filmpalast.to)' },
             ];
 
-            const [result] = await UI.menu(options, (o) => `${o.label}${UI.R} ${UI.DIM}${o.site}`, 'Was willst du schauen?');
+            UI()()
+            const [result] = await UI.menu(options, (o) => `${o.label}${UI.ANSI._} ${UI.ANSI.dim}${o.site}`, 'Was willst du schauen?');
 
-            if (result.id === 'tv') {
-                const { show, query } = await App.TV.search();
-                if (!show) continue;
-
-                const seasons = await App.TV.selectSeasons(show);
-                const episodes = await App.TV.selectEpisodes(show, seasons);
-
-                await new TvScraper().scrape({ ...show, episodes });
-            }
-
-            if (result.id === 'movie') {
-                const { movies, query } = await App.Movie.search();
-                await new MovieScraper().scrape(movies, query);
-            }
+            if (result.id === 'movie') await App.Movie.run();
+            if (result.id === 'tv') await App.TV.run();
         }
     }
 
     /* ─── Movie flow ──────────────────────────────────────────── */
 
     static Movie = {
+        run: async () => {
+            while (true) {
+                const { tmdb, search_title } = await App.Movie.search();
+                await new MovieScraper({ tmdb, search_title }).init();
+
+                UI()();
+                const options = [
+                    { id: 'again', label: 'Anderen Film suchen' },
+                    { id: 'back',  label: 'Zurück' },
+                ];
+                const [choice] = await UI.menu(options, (o) => o.label, 'Was jetzt?');
+                if (choice.id === 'back') return;
+            }
+        },
+
         search: async () => {
             while (true) {
-                const query = await UI.lineInput(`${UI.BRIGHT}${UI.PRIMARY}? ${UI.R}Suche einen Film: `);
+                const query = await UI.lineInput(`${UI.ANSI.primary}? ${UI.ANSI._}Suche eine Serie: `);
                 if (!query) continue;
 
-                UI.print(`  ${UI.DIM}Searching…${UI.R}`);
+                UI.dim(`  Searching…`)();
                 const results = await TMDB.searchMovie(query);
-                UI.clearLine();
-                UI.moveUp(1);
-                UI.clearLine();
+                UI.clear();
+                UI.cursor.up(1);
+                UI.clear();
 
                 if (results.length === 0) {
-                    UI.println(UI.YELLOW, '! ', UI.RED, `Kein Film namens '`, UI.R, query, UI.RED, `' gefunden.`, UI.R);
+                    UI.yellow('! ').red(`Kein Film namens '`)._(query).red(`' gefunden.`)();
                     continue;
                 }
 
-                const year = (s)=> s.release_date.split('-')[0] ?? '?'
-                const movies = await UI.menu(results, (s) => `${UI.BRIGHT}${s.title}${UI.R} ${UI.DIM}(${year(s)})${UI.R}`, 'Wähle einen Film:', { multi: true });
+                const year = (s) => s.release_date?.split('-')[0] ?? '?';
+                const [movie] = await UI.menu(results, (s) => `${s.title} ${UI.ANSI.dim}(${year(s)})${UI.ANSI._}`, 'Wähle einen Film:');
 
-                return { query, movies };
+                return { tmdb: String(movie.id), search_title: movie.title };
             }
         },
     };
@@ -74,111 +72,149 @@ class App {
     /* ─── TV flow ─────────────────────────────────────────────── */
 
     static TV = {
-        search: async () => {
+        run: async () => {
+            let lastShow = null;
+
             while (true) {
-                const query = await UI.lineInput(`${UI.BRIGHT}${UI.PRIMARY}? ${UI.R}Suche eine Serie: `);
-                if (!query) continue;
+                let show;
+                let seasons;
 
-                UI.print(`  ${UI.DIM}Searching…${UI.R}`);
-                const results = await TMDB.searchTv(query);
-                UI.clearLine();
-                UI.moveUp(1);
-                UI.clearLine();
-
-                if (results.length === 0) {
-                    UI.println(UI.BRIGHT, UI.PRIMARY, '! ', UI.R, UI.RED, `Keine Serie namens `, UI.R, query, UI.RED, ' gefunden.');
-                    continue;
+                if (lastShow) {
+                    UI()();
+                    const options = [
+                        { id: 'same',  label: lastShow.name },
+                        { id: 'other', label: 'Andere Serie suchen' },
+                        { id: 'back',  label: 'Zurück' },
+                    ];
+                    const [choice] = await UI.menu(
+                        options,
+                        (o) =>
+                            o.id === 'same'
+                                ? `${UI.ANSI.dim}Gleiche Serie:${UI.ANSI._} ${UI.ANSI.primary}${o.label}`
+                                : o.label,
+                        'Was jetzt?',
+                    );
+                    if (choice.id === 'back') return;
+                    if (choice.id === 'other') { lastShow = null; continue; }
+                    show = lastShow;
+                    seasons = await App.TV.selectSeasons(show);
+                } else {
+                    const result = await App.TV.search();
+                    show = result.show;
+                    seasons = result.seasons;
                 }
 
-                const year = (s) => s.first_air_date.split('-')[0] ?? '?'
-                const [show] = await UI.menu(results, (s) => `${UI.BRIGHT}${s.name}${UI.R} ${UI.DIM}(${year(s)})${UI.R}`, `Wähle eine Serie: ${UI.BOLD}${UI.SECONDARY}${query}`);
-
-                return { query, show };
+                await new TvScraper({ tmdb: String(show.id), seasons }).init();
+                lastShow = show;
             }
         },
 
+        search: async () => {
+            while (true) {
+                const query = await UI.lineInput(`${UI.ANSI.primary}? ${UI.ANSI._}Suche eine Serie: `);
+                if (!query) continue;
+
+                UI.dim(`  Searching…`)();
+                const results = await TMDB.searchTv(query);
+                UI.clearLine();
+                UI.cursor.up(1);
+                UI.clearLine();
+
+                if (results.length === 0) {
+                    UI.primary('! ')._.red('Keine Serie namens ')._(query).red(' gefunden.');
+                    continue;
+                }
+
+                const year = (s) => s.first_air_date?.split('-')[0] ?? '?';
+                const [show] = await UI.menu(
+                    results,
+                    (s) => `${s.name}${UI.ANSI._} ${UI.ANSI.dim}(${year(s)})${UI.ANSI._}`,
+                    `Wähle eine Serie: ${UI.ANSI.bold}${UI.ANSI.secondary}${query}`,
+                );
+
+                const seasons = await App.TV.selectSeasons(show);
+                return { show, seasons };
+            }
+        },
+
+        /**
+         * @param {any} show
+         */
         selectSeasons: async (show) => {
-            UI.print(`  ${UI.DIM}Lade Staffeln…${UI.R}`);
+            UI.dim('  Lade Staffeln…');
             const seasons = await TMDB.getSeasons(show.id);
             UI.clearLine();
 
             if (seasons.length === 0) {
-                UI.println(`  ${UI.RED}Keine Staffeln gefunden.${UI.R}`);
+                UI.red('  Keine Staffeln gefunden.');
                 process.exit(1);
             }
 
-            const selected = await UI.menu(seasons, (s) => `${UI.BRIGHT}${s.name}${UI.R} ${UI.DIM}(${s.episode_count} Folgen)${UI.R}`, 'Staffeln auswählen', { multi: true });
+            const selected = await UI.menu(seasons, (s) => `${s.name} ${UI.ANSI.dim}(${s.episode_count} Folgen)${UI.ANSI._}`, 'Staffeln auswählen', { multi: true });
 
-            return selected.map((s) => s.season_number);
+            const seasonNumbers = selected.map((s) => s.season_number);
+            const episodeMap = await App.TV.selectEpisodes(show, seasonNumbers);
+            return episodeMap;
         },
 
-        selectEpisodes: async (show, seasons) => {
-            UI.print(`  ${UI.DIM}Lade Folgen (${seasons.length} Staffel${seasons.length > 1 ? 'n' : ''})…${UI.R}`);
+        /**
+         * @param {any} show
+         * @param {number[]} seasonNumbers
+         */
+        selectEpisodes: async (show, seasonNumbers) => {
+            UI.dim('  Lade Folden (')(seasonNumbers.length)(' Staffel')(seasonNumbers.length > 1 ? 'n' : '')('…')();
 
             const seasonEpisodes = await Promise.all(
-                seasons.map(async (season) => {
+                seasonNumbers.map(async (season) => {
                     const eps = await TMDB.getEpisodes(show.id, season);
-                    return eps.map((e) => ({
-                        id: e.id,
-                        name: e.name,
-                        episode_number: e.episode_number,
-                        season, // normalised field name
-                    }));
+                    return { season, eps };
                 }),
             );
 
             UI.clearLine();
 
-            const allEpisodes = seasonEpisodes.flat();
+            const allEpisodes = seasonEpisodes.flatMap(({ season, eps }) => eps.map((e) => ({ ...e, season })));
 
             if (allEpisodes.length === 0) {
-                UI.println(`  ${UI.RED}Keine Folgen gefunden.${UI.R}`);
+                UI.red('  Keine Folgen gefunden.')();
                 process.exit(1);
             }
 
-            const SELECT_ALL = {
-                id: -1,
-                name: '__ALL__',
-                episode_number: -1,
-                season: -1,
-            };
-
+            const SELECT_ALL = { _selectAll: true, season: -1, episode_number: -1, name: '__ALL__' };
             const items = [SELECT_ALL, ...allEpisodes];
 
             const selected = await UI.menu(
                 items,
                 (e) => {
-                    if (e.name === '__ALL__') {
-                        return `${UI.BRIGHT}${UI.PRIMARY}✦ Alle auswählen${UI.R} ` + `${UI.DIM}(${allEpisodes.length} Folgen)${UI.R}`;
+                    if (e._selectAll) {
+                        return `${UI.ANSI.primary}✦ Alle auswählen${UI.ANSI._} ${UI.ANSI.dim}(${allEpisodes.length} Folgen)${UI.ANSI._}`;
                     }
                     const pad = (n) => String(n).padStart(2, '0');
                     const code = `S${pad(e.season)}E${pad(e.episode_number)}`;
-                    return `${UI.DIM}${code}${UI.R}  ${UI.BRIGHT}${e.name}${UI.R}`;
+                    return `${UI.ANSI.dim}${code}${UI.ANSI._}  ${e.name}${UI.ANSI._}`;
                 },
                 'Folgen auswählen',
                 { multi: true },
             );
 
-            if (selected.some((e) => e.name === '__ALL__')) {
-                return allEpisodes;
-            }
+            const resolved = selected.some((e) => e._selectAll) ? allEpisodes : selected;
 
-            return selected.filter((e) => e.name !== '__ALL__');
+            // Build { seasonNum: [episodeNum, ...] } map expected by TvScraper
+            return resolved.reduce((map, e) => {
+                (map[e.season] ??= []).push(e.episode_number);
+                return map;
+            }, {});
         },
     };
 }
 
-/* ---------------------------
-   Bootstrap
----------------------------- */
-
 new App()
     .run()
     .catch((err) => {
-        UI.println(`\n${UI.RED}Fatal error: ${err.message}`);
-        if (err.stack) UI.println(UI.RED, UI.BRIGHT, 'Stack:\n', err.stack);
+        if (!err.message) return;
+        UI().red('Fatal error: ')(err.message)();
+        if (err.stack) UI.red('Stack:')()(err.stack)();
     })
     .finally(async () => {
-        await new Browser().close();
-        UI.println(UI.GREEN, 'Bye');
+        UI.green('Bye');
     });

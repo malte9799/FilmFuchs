@@ -1,273 +1,440 @@
 import readline from 'readline';
 
-const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-
-class Status {
-  constructor(...titleParts) {
-    this.title = titleParts.join('');
-    this.lines = [];
-    this.frame = 0;
-    this.running = true;
-
-    UI.showCursor(false);
-    UI.println('');
-
-    this.interval = setInterval(() => this.render(), 80);
-  }
-
-  log(...msg) {
-    UI.println();
-    this.lines.push(msg.join(''));
-  }
-
-  replace(...msg) {
-    this.lines.pop();
-    this.lines.push(msg.join(''));
-  }
-
-  render() {
-    const spinner = this.running
-      ? SPINNER[this.frame++ % SPINNER.length]
-      : `${UI.SECONDARY}┌`;
-
-    UI.moveUp(this.lines.length + 1);
-    UI.clearLine();
-    UI.println(`${UI.PRIMARY}${spinner}${UI.R} ${UI.BOLD}${this.title}${UI.R}`);
-
-    this.lines.forEach((line, i) => {
-      UI.clearLine();
-      const prefix = i === this.lines.length - 1 ? '└' : '│';
-      UI.println(` ${UI.SECONDARY}${prefix}${UI.R} ${line}`);
-    });
-  }
-
-  cleanup() {
-    UI.showCursor(true);
-    this.running = false;
-    clearInterval(this.interval);
-
-    UI.clearLine();
-    for (let i = 0; i < this.lines.length + 1; i++) {
-      UI.moveUp(1);
-      UI.clearLine();
-    }
-  }
-
-  done(close, ...msg) {
-    UI.showCursor(true);
-    if (close) {
-      this.cleanup();
-      UI.println(`${UI.GREEN}✔${UI.R} ${this.title}`);
-      if (msg.length) UI.println(`${UI.DIM}${msg.join('')}${UI.R}`);
-    } else {
-      this.running = false;
-      clearInterval(this.interval);
-      if (msg.length) {
-        this.log(...msg);
-        this.render();
-      }
-    }
-  }
+class Theme {
+    static primary = [223, 123, 114];
+    static secondary = [255, 255, 184];
 }
 
-export default class UI {
-  /* ── Factory ──────────────────────────────────────────────── */
+const ANSI = {
+    primary: `\x1b[38;2;${Theme.primary.join(';')}m`,
+    bgPrimary: `\x1b[48;2;${Theme.primary.join(';')}m`,
+    secondary: `\x1b[38;2;${Theme.secondary.join(';')}m`,
+    bgSecondary: `\x1b[48;2;${Theme.secondary.join(';')}m`,
 
-  static Status = (...msg) => new Status(...msg);
+    reset: '\x1b[0m',
+    _: '\x1b[0m',
+    bold: '\x1b[1m',
+    dim: '\x1b[2m',
+    italic: '\x1b[3m',
+    underline: '\x1b[4m',
+    blink: '\x1b[5m',
+    blink2: '\x1b[6m',
+    inverse: '\x1b[7m',
+    hidden: '\x1b[8m',
+    strikethrough: '\x1b[9m',
 
-  /* ── Output helpers ───────────────────────────────────────── */
+    black: '\x1b[30m',
+    red: '\x1b[31m',
+    green: '\x1b[32m',
+    yellow: '\x1b[33m',
+    blue: '\x1b[34m',
+    magenta: '\x1b[35m',
+    cyan: '\x1b[36m',
+    white: '\x1b[37m',
 
-  static println = (...msg) => console.log(msg.join('') + UI.R);
-  static print = (...msg) => process.stdout.write(msg.join('') + UI.R);
-  static clearLine = () => process.stdout.write('\r\x1b[K');
-  static moveUp = (n) => process.stdout.write(`\x1b[${n}A`);
-  static showCursor = (show = true) =>
-    process.stdout.write(show ? '\x1b[?25h' : '\x1b[?25l');
+    bgBlack: '\x1b[40m',
+    bgRed: '\x1b[41m',
+    bgGreen: '\x1b[42m',
+    bgYellow: '\x1b[43m',
+    bgBlue: '\x1b[44m',
+    bgMagenta: '\x1b[45m',
+    bgCyan: '\x1b[46m',
+    bgWhite: '\x1b[47m',
+    /**
+     * @param {number} r
+     * @param {number} g
+     * @param {number} b
+     * @returns {string}
+     */
+    rgb: (r, g, b) => `\x1b[38;2;${r};${g};${b}m`,
+    /**
+     * @param {number} r
+     * @param {number} g
+     * @param {number} b
+     * @returns {string}
+     */
+    bgRgb: (r, g, b) => `\x1b[48;2;${r};${g};${b}m`,
+    /**
+     * @param {number|number[]} r
+     * @param {number} [g]
+     * @param {number} [b]
+     * @returns {string}
+     */
+    underlineRgb: (r, g, b) => {
+        Array.isArray(r) ? ({ r, g, b } = { r: r[0], g: r[1], b: r[2] }) : '';
+        return `${ANSI.underline}\x1b[58;2;${r};${g};${b}m`;
+    },
+};
 
-  /* ── ANSI escapes ─────────────────────────────────────────── */
+/**
+ * @param {unknown} text
+ * @param {...unknown} args
+ * @returns {string}
+ */
+function format(text, ...args) {
+    let i = 0;
+    return String(text).replace(/%[sdj]/g, () => String(args[i++]));
+}
 
-  static R         = '\x1b[0m';
-  static BOLD      = '\x1b[1m';
-  static DIM       = '\x1b[2m';
-  static UNDERLINE = '\x1b[4m';
-  static BRIGHT    = '\x1b[22m';
-  static GREEN     = '\x1b[32m';
-  static RED       = '\x1b[31m';
-  static BLUE      = '\x1b[34m';
-  static MAGENTA   = '\x1b[35m';
-  static WHITE     = '\x1b[37m';
-  static YELLOW    = '\x1b[33m';
+/**
+ * @param {string[]} styles
+ * @param {unknown} text
+ * @param {unknown[]} args
+ * @returns {string}
+ */
+function render(styles, text, args) {
+    const formatted = args.length ? format(text, ...args) : String(text);
+    const resolved = styles.map((s) => (typeof s === 'function' ? s() : s)).join('');
+    return resolved + formatted + ANSI.reset;
+}
 
-  /* ── Brand colours (RGB) ──────────────────────────────────── */
-
-  static #primary   = [223, 123, 114];
-  static #secondary = [255, 255, 184];
-
-  static PRIMARY   = `\x1b[38;2;${[223, 123, 114].join(';')}m`;
-  static SECONDARY = `\x1b[38;2;${[255, 255, 184].join(';')}m`;
-  static BGPRIMARY = `\x1b[48;2;${[223, 123, 114].join(';')}m`;
-
-  /* ── Input ────────────────────────────────────────────────── */
-
-  /**
-   * Read a single line from stdin.
-   *
-   * @param {string} question  Prompt text (may contain ANSI escapes).
-   * @returns {Promise<string>}
-   */
-  static async lineInput(question) {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
+/**
+ * @param {string[]} [styles]
+ * @returns {Function}
+ */
+function createUI(styles = []) {
+    const fn = ((text = '\n', ...args) => {
+        const out = render(styles, text, args);
+        process.stdout.write(out);
+        return createUI(styles);
     });
 
-    return new Promise((resolve, reject) => {
-      const onSigint = () => {
-        UI.println();
-        rl.close();
-        reject(new Error('Aborted'));
-      };
+    for (const [key, value] of Object.entries(ANSI)) {
+        Object.defineProperty(fn, key, {
+            get() {
+                if (typeof value === 'function') {
+                    return (...args) => createUI([...styles, value(...args)]);
+                }
+                return createUI([...styles, value]);
+            },
+        });
+    }
+    return fn;
+}
 
-      rl.on('SIGINT', onSigint);
-      rl.question(question, (ans) => {
-        rl.removeListener('SIGINT', onSigint);
-        rl.close();
-        resolve(ans.trim());
-      });
-    });
-  }
+export const UI = Object.assign(createUI(), {
+    Status: (...title) => new Status(...title),
+    ANSI: ANSI,
+    cursor: {
+        hide: () => process.stdout.write('\x1b[?25l'),
+        show: () => process.stdout.write('\x1b[?25h'),
+        up: (n = 1) => process.stdout.write(`\x1b[${n}A`),
+        down: (n) => process.stdout.write(`\x1b[${n}B`),
+    },
 
-  /**
-   * Interactive keyboard-driven menu.
-   *
-   * @template T
-   * @param {T[]} items
-   * @param {(item: T) => string} labelFn
-   * @param {string} title
-   * @param {{ multi?: boolean }} [options]
-   * @returns {Promise<T[]>}
-   */
-  static async menu(items, labelFn, title, { multi = false } = {}) {
-    if (process.stdin.isTTY) process.stdin.setRawMode(true);
-    process.stdin.resume().setEncoding('utf8');
+    clear: () => process.stdout.write('\x1b[2K'),
+    clearLine: () => process.stdout.write('\x1b[2K'),
+    clearEnd: () => process.stdout.write('\x1b[0J'),
+    clearStart: () => process.stdout.write('\x1b[1J'),
+    /**
+     * @param {number} n
+     */
+    clearLines: (n) => {
+        UI.cursor.up(n);
+        UI.clearEnd();
+    },
+    /**
+     * @param {string} question
+     * @returns {Promise<string>}
+     */
+    lineInput: async (question) => {
+        const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout,
+        });
 
-    let cursor = 0;
-    let start = 0;
-    const PAGE = 10;
-    const selected = new Set();
-    let lastRenderLines = 0;
+        return new Promise((resolve, reject) => {
+            const onSigint = () => {
+                UI();
+                rl.close();
+                reject(('Aborted'));
+            };
 
-    const clampWindow = () => {
-      const mid = Math.floor((PAGE / 2)-.5);
-      start = cursor - mid;
-      if (start < 0) start = 0;
-      if (start + PAGE > items.length) start = Math.max(0, items.length - PAGE);
-    };
+            rl.on('SIGINT', onSigint);
+            rl.question(question, (ans) => {
+                rl.removeListener('SIGINT', onSigint);
+                rl.close();
+                resolve(ans.trim());
+            });
+        });
+    },
+    /**
+     * @param {any[]} items
+     * @param {(item: any) => string} labelFn
+     * @param {string} title
+     * @param {{ multi?: boolean }} [options]
+     * @returns {Promise<any[]>}
+     */
+    menu: async function (items, labelFn, title, options = { multi: false }) {
+        const { multi = false } = options;
 
-    const render = () => {
-      UI.showCursor(false);
-      let lines = 0;
+        if (process.stdin.isTTY) process.stdin.setRawMode(true);
+        process.stdin.resume().setEncoding('utf8');
 
-      UI.println(UI.BRIGHT, UI.PRIMARY, '? ', UI.R, UI.BRIGHT, title);
-      lines++;
+        let cursor = 0;
+        let start = 0;
+        const PAGE = 10;
+        const selected = new Set();
+        let lastRenderLines = 0;
 
-      const hasAbove = start > 0;
-      const hasBelow = start + PAGE < items.length;
-      const arrow = (sym, n) => `${UI.DIM}${sym} ${n} more${UI.R}`;
+        const clampWindow = () => {
+            const mid = Math.floor(PAGE / 2);
+            start = cursor - mid;
+            if (start < 0) start = 0;
+            if (start + PAGE > items.length) {
+                start = Math.max(0, items.length - PAGE);
+            }
+        };
 
-      if (hasAbove) {
-        UI.println(arrow('▲', start));
-        lines++;
-      }
+        const render = () => {
+            UI.cursor.hide();
+            let lines = 0;
+            UI.primary('? ')._.bold(title)();
+            lines++;
+            const hasAbove = start > 0;
+            const hasBelow = start + PAGE < items.length;
 
-      // Fix: slice directly from `start` — `hasAbove` must not shrink the window.
-      const visible = items.slice(start, start + PAGE);
+            if (hasAbove) {
+                UI.dim('▲ ')(start)(' more')();
+                lines++;
+            }
 
-      visible.forEach((item, i) => {
-        const index = start + i;
-        const isCursor = index === cursor;
-        const isSel    = selected.has(index);
-        const cur  = isCursor ? `${UI.BLUE}❱` : ' ';
-        const sel  = multi ? (isSel ? `${UI.GREEN}◉ ` : `${UI.DIM}○${UI.R} `) : '';
-        UI.println(`${cur} ${UI.R}`, sel, labelFn(item));
-        lines++;
-      });
+            const visible = items.slice(start, start + PAGE);
+            visible.forEach((item, i) => {
+                const index = start + i;
+                const isCursor = index === cursor;
+                const isSel = selected.has(index);
+                const cur = isCursor ? `${UI.ANSI.blue}❱` : ' ';
+                const sel = multi ? (isSel ? `${UI.ANSI.green}◉ ` : `${UI.ANSI.dim}○${UI.ANSI.reset} `) : '';
+                UI(cur)._(sel)(labelFn(item))();
+                lines++;
+            });
 
-      if (hasBelow) {
-        UI.println(arrow('▼', items.length - (start + PAGE)));
-        lines++;
-      }
+            if (hasBelow) {
+                UI.dim('▼ ')(items.length - (start + PAGE), ' more')();
+                lines++;
+            }
 
-      UI.println();
-      lines++;
+            UI();
+            lines++;
+            lastRenderLines = lines;
+        };
 
-      const hint =
-        `${UI.BRIGHT}${UI.PRIMARY}<↑↓>${UI.R}${UI.DIM} navigate` +
-        (multi ? ` | ${UI.BRIGHT}${UI.PRIMARY}<space>${UI.R}${UI.DIM} select` : '') +
-        ` | ${UI.BRIGHT}${UI.PRIMARY}<enter>${UI.R}${UI.DIM} confirm`;
-      UI.println(hint);
-      lines++;
+        const clear = () => {
+            for (let i = 0; i < lastRenderLines; i++) {
+                UI.cursor.up(1);
+                UI.clear();
+            }
+        };
 
-      lastRenderLines = lines;
-    };
+        render();
 
-    const clear = () => {
-      for (let i = 0; i < lastRenderLines; i++) {
-        UI.moveUp(1);
-        UI.clearLine();
-      }
-    };
+        return new Promise((resolve, reject) => {
+            const cleanup = () => {
+                process.stdin.setRawMode(false);
+                process.stdin.pause();
+                process.stdin.removeListener('data', onData);
+                UI.cursor.show();
+            };
 
-    render();
+            const onData = (key) => {
+                if (key === '') {
+                    cleanup();
+                    reject(('Aborted'));
+                    return;
+                }
 
-    return new Promise((resolve, reject) => {
-      const cleanup = () => {
-        process.stdin.setRawMode(false);
-        process.stdin.pause();
-        process.stdin.removeListener('data', onData);
-        UI.showCursor(true);
-      };
+                if (key === '\x1b[A') cursor = (cursor - 1 + items.length) % items.length;
+                if (key === '\x1b[B') cursor = (cursor + 1) % items.length;
+                clampWindow();
 
-      const onData = (key) => {
-        // Ctrl-C
-        if (key === '\u0003') {
-          cleanup();
-          reject(new Error('Aborted'));
-          return;
+                if (key === ' ' && multi) {
+                    selected.has(cursor) ? selected.delete(cursor) : selected.add(cursor);
+                }
+
+                if (key === '\r' || key === '\n') {
+                    if (!multi || selected.size === 0) {
+                        selected.add(cursor);
+                    }
+
+                    const result = Array.from(selected)
+                        .sort((a, b) => a - b)
+                        .map((i) => items[i]);
+
+                    cleanup();
+                    clear();
+                    UI.primary('? ')._.bold(title)();
+                    result.forEach((item) => {
+                        UI.green('✔ ')._(labelFn(item))();
+                    });
+                    UI();
+                    resolve(result);
+                    return;
+                }
+
+                clear();
+                render();
+            };
+
+            process.stdin.on('data', onData);
+        });
+    },
+});
+export default UI;
+
+export class StatusManager {
+    /** @type {Status[]} */
+    static instances = [];
+    /** @type {ReturnType<typeof setInterval>|null} */
+    static interval = null;
+    static lastRenderedLines = 0;
+
+    /** @param {Status} instance */
+    static register(instance) {
+        if (this.instances.length === 0) {
+            UI.cursor.hide();
+            this.interval = setInterval(() => this.renderAll(), 80);
         }
+        this.instances.push(instance);
+    }
 
-        if (key === '\x1b[A') cursor = (cursor - 1 + items.length) % items.length;
-        if (key === '\x1b[B') cursor = (cursor + 1) % items.length;
-        clampWindow();
-
-        if (key === ' ' && multi) {
-          selected.has(cursor) ? selected.delete(cursor) : selected.add(cursor);
+    static clearCurrentView() {
+        if (this.lastRenderedLines > 0) {
+            UI.cursor.up(this.lastRenderedLines);
+            UI.clearEnd();
+            this.lastRenderedLines = 0;
         }
+    }
 
-        if (key === '\r' || key === '\n') {
-          if (!multi || selected.size === 0) selected.add(cursor);
+    static unregisterAll() {
+        for (const instance of this.instances) {
+            StatusManager.unregister(instance);
+        }
+    }
 
-          const result = Array.from(selected)
-            .sort((a, b) => a - b)
-            .map((i) => items[i]);
+    /** @param {Status} instance */
+    static unregister(instance) {
+        this.clearCurrentView();
 
-          cleanup();
-          clear();
+        this.instances = this.instances.filter((i) => i !== instance);
+        instance.render();
 
-          UI.println(`${UI.BRIGHT}${UI.PRIMARY}? ${UI.R}${UI.BRIGHT}${title}`);
-          result.forEach((item) => {
-            UI.println(`${UI.BRIGHT}${UI.GREEN}✔${UI.R} ${labelFn(item)}`);
-          });
-          UI.println();
-
-          resolve(result);
+        if (this.instances.length === 0 && this.interval) {
+            clearInterval(this.interval);
+            this.interval = null;
+            UI.cursor.show();
         } else {
-          clear();
-          render();
+            this.renderAll();
         }
-      };
+    }
 
-      process.stdin.on('data', onData);
-    });
-  }
+    static renderAll() {
+        if (this.lastRenderedLines > 0) {
+            UI.cursor.up(this.lastRenderedLines);
+        }
+
+        let count = 0;
+        for (const instance of this.instances) {
+            instance.render();
+            count += instance.lines.length + 1;
+        }
+        this.lastRenderedLines = count;
+    }
+}
+
+export class Status {
+    static SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    /** @type {string} */
+    title;
+    /** @type {string[]} */
+    lines = [];
+    /** @type {number} */
+    frame = 0;
+    /** @type {boolean} */
+    running = true;
+    /** @type {number} */
+    startTime;
+    /** @type {string|undefined} */
+    finishedHeader;
+
+    constructor(...title) {
+        this.title = title.join('');
+        this.startTime = performance.now();
+
+        // Push initial spacing so the first render doesn't overwrite existing logs
+        UI();
+        StatusManager.lastRenderedLines++;
+
+        StatusManager.register(this);
+    }
+
+    log(...msg) {
+        if (!this.running) return;
+        this.lines.push(msg.join(''));
+        StatusManager.lastRenderedLines++;
+        UI();
+    }
+
+    replace(...msg) {
+        if (!this.running) return;
+        if (this.lines.length > 0) this.lines.pop();
+        this.lines.push(msg.join(''));
+    }
+
+    render() {
+        const elapsed = (performance.now() - this.startTime) / 1000;
+        const elapsedText = elapsed > 0.1 ? `${elapsed.toFixed(0)}s` : '';
+
+        // Render Title Line
+        UI.clear();
+        if (this.finishedHeader) {
+            UI(this.finishedHeader)();
+        } else {
+            const spinner = this.running ? Status.SPINNER[this.frame++ % Status.SPINNER.length] : `${UI.ANSI.green}✔`;
+            UI.primary.underlineRgb(Theme.secondary)(spinner)._(' ').bold(this.title)._.dim(' ')(elapsedText)();
+        }
+
+        // Render Child Lines
+        this.lines.forEach((line, i) => {
+            UI.clear();
+            const prefix = i === this.lines.length - 1 ? '└' : '│';
+            UI.secondary(prefix)._(' ')(line)();
+        });
+    }
+
+    /**
+     * @param {{ close?: boolean, status?: 'success'|'warning'|'error'|'custom', time?: boolean }} [opts]
+     * @param {...string} msg
+     */
+    done({ close = true, status = 'success', time = true } = {}, ...msg) {
+        if (!this.running) return;
+        const Tms = performance.now() - this.startTime;
+        const Ts = Tms / 1000;
+        const finalMsg = msg.length ? msg.join('') : this.title;
+        // const timeDisplay = time ? UI.ANSI.reset + UI.ANSI.dim + (Ts > 1 ? ` ${Ts.toFixed(1)}s` : ` ${Tms.toFixed(0)}ms`) + UI.ANSI.reset : '';
+        const timeDisplay = time ? UI.ANSI.reset + UI.ANSI.dim + (Ts >= 10 ? ` ${Ts.toFixed(1)}s` : `  ${Ts.toFixed(1)}s`) + UI.ANSI.reset : '';
+
+        this.running = false;
+
+        const prefix =
+            ({
+                success: `${UI.ANSI.green}✔`,
+                warning: `${UI.ANSI.yellow}${UI.ANSI.bold}!`,
+                error: `${UI.ANSI.red}✖`,
+                custom: '',
+            }[status] || '') +
+            UI.ANSI.reset +
+            ' ';
+        if (close) {
+            if (finalMsg.includes('\n')) {
+                const [first, ...rest] = finalMsg.split('\n');
+                this.finishedHeader = prefix + UI.ANSI.bold + first + UI.ANSI.reset + timeDisplay + '\n' + rest.join('\n');
+            } else this.finishedHeader = prefix + UI.ANSI.bold + finalMsg + timeDisplay;
+            this.lines = [];
+        } else {
+            this.finishedHeader = UI.ANSI.underlineRgb(Theme.secondary) + prefix + UI.ANSI.bold + this.title + timeDisplay;
+            if (msg.length) this.lines.push(UI.ANSI.bold + msg.join(''));
+        }
+        StatusManager.unregister(this);
+    }
 }

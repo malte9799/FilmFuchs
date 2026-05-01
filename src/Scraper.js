@@ -1,413 +1,541 @@
+import { connect } from 'puppeteer-real-browser';
+import StealthPlugin from 'puppeteer-extra-plugin-stealth';
+import net from 'net';
+import TMDB from './tmdb.js';
+import UI, { StatusManager } from './ui.js';
+
+const originalEmit = process.emit;
+process.emit = function (name, data, ...rest) {
+    if (name === 'warning' && data?.message?.includes('SOCKS5')) return false;
+    return originalEmit.apply(process, [name, data, ...rest]);
+};
 import { fetch, ProxyAgent } from 'undici';
-import Browser, { AD_BLOCKLIST } from './Browser.js';
-import UI from './UI.js';
-import TMDB from './TMDB.js';
+const PROXY = 'socks5://127.0.0.1:9050';
+const dispatcher = new ProxyAgent(PROXY);
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const LINKS = [
+    'voe.sx',
+    'vide0.net',
+    'dhtpre.com',
+    'veev.to',
+    'veevcdn.co',
+    'filemoon.to',
+    'streamtape.com',
+    'doodstream.com',
+    'mp4upload.com',
+    'vidoza.net',
+    'dsvplay.com',
+    'vinovo.to',
+    'filelions.to',
+];
 
-const dispatcher = new ProxyAgent('socks5://127.0.0.1:9050');
 /**
- * Stream hosts in descending preference order.
- * The sniffer captures any request URL that contains one of these strings.
+ * @param {string} html
+ * @param {string[]} [links]
+ * @returns {string[]}
  */
-const PRIORITY = ['voe.sx', 'veev.to', 'filemoon.to', 'streamtape.com', 'doodstream.com', 'mp4upload.com'];
-
-function extractLinks(html) {
-    const escapedLinks = PRIORITY.map((link) => link.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    const regex = new RegExp(`https?:\\/\\/(?:www\\.)?(?:${escapedLinks.join('|')})(?:[\\/?#][^\\s"'<>]*)?`, 'gi');
+function findLinks(html, links = LINKS) {
+    const escaped = links.map((l) => l.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const regex = new RegExp(`(?:https?:)?\\/\\/(?:www\\.)?(?:${escaped.join('|')})(?:[\\/?#][^\\s"'<>]*)?`, 'gi');
     return [...new Set(html.match(regex) ?? [])];
 }
-/**
- * Build a URL-safe slug from a display title.
- *
- * @param {string} name
- * @returns {string}
- */
-const makeSlug = (name) =>
-    name
+
+/** @param {string} text */
+const makeSlug = (text) =>
+    (text ?? '')
         .toLowerCase()
         .replace(/'/g, '')
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '');
 
-/* ─────────────────────────────────────────────
-   MovieScraper
-───────────────────────────────────────────── */
-
-export class MovieScraper {
-    constructor() {
-        /** @type {InstanceType<typeof import('./UI.js').default['Status']> | null} */
-        this.status = null;
-    }
-
-    /* ── Private helpers ── */
-
-    /**
-     * Fetch the HTML of a URL through the Tor proxy.
-     *
-     * @param {string} url
-     * @returns {Promise<string | null>}  `null` on network error or non-2xx status.
-     */
-    async _fetchHtml(url) {
-        try {
-            const res = await fetch(url, { dispatcher });
-            if (!res.ok) return null;
-            return await res.text();
-        } catch {
-            return null;
-        }
-    }
-
-    /**
-     * Fetch a movie page and extract stream links from the HTML.
-     *
-     * @param {string} url
-     * @param {string} label  Human-readable label for log messages.
-     * @returns {Promise<string[]>}
-     */
-    async _extractStreamsFromPage(url, label) {
-        this.status?.log(`${UI.DIM}Fetching ${label}…${UI.R}`);
-        const html = await this._fetchHtml(url);
-
-        if (!html) {
-            this.status?.log(`${UI.YELLOW}✗ No page returned${UI.R}`);
-            return [];
-        }
-
-        const links = extractLinks(html);
-
-        if (links.length) {
-            this.status?.log(`${UI.GREEN}${links.length} link(s) found${UI.R}`);
-        } else {
-            this.status?.log(`${UI.YELLOW}No links on page${UI.R}`);
-        }
-
-        return links;
-    }
-
-    /**
-     * Search filmpalast.to and return matched results.
-     *
-     * @param {string} query
-     * @returns {Promise<Array<{ href: string, title: string }>>}
-     */
-    async _search(query) {
-        const url = `https://filmpalast.to/search/title/${encodeURIComponent(query)}`;
-        this.status?.log(`${UI.DIM}Search → ${url}${UI.R}`);
-
-        const html = await this._fetchHtml(url);
-        if (!html) return [];
-
-        const re = /<a\s+(?=[^>]*href=["']([^"']+)["'])(?=[^>]*title=["']([^"']+)["'])[^>]*>/gi;
-
-        const results = [];
-        const seen = new Set();
-        let m;
-
-        while ((m = re.exec(html)) !== null) {
-            const href = m[1].replace(/^\/\//, 'https://');
-            const title = m[2];
-            if (!href.includes('filmpalast.to/stream/') || seen.has(href)) continue;
-            seen.add(href);
-            results.push({ href, title });
-        }
-
-        return results;
-    }
-
-    /**
-     * Pick the best search result for a movie, or `null` if none is obvious.
-     *
-     * @param {Array<{ href: string, title: string }>} results
-     * @param {{ title: string, germanTitle?: string, year?: string | number }} movie
-     * @returns {{ href: string, title: string } | null}
-     */
-    _pickBestResult(results, movie) {
-        const target = (movie.germanTitle || movie.title).toLowerCase();
-        const year = movie.year?.toString();
-
-        return (
-            results.find((r) => r.title.toLowerCase() === target) ??
-            results.find((r) => r.title.toLowerCase().includes(target) || target.includes(r.title.toLowerCase())) ??
-            (year ? results.find((r) => r.title.includes(`(${year})`)) : null) ??
-            null
-        );
-    }
-
-    /**
-     * Scrape stream links for one or more movies.
-     *
-     * @param {Array<{ title: string, germanTitle?: string, year?: string | number }>} movies
-     * @returns {Promise<Array<{ movie: string, links: string[] }>>}
-     */
-    async scrape(movies, query) {
-        // https://moviedream.cx/film/0800080/deutsch
-        const results = [];
-
-        for (const movie of movies) {
-            const label = `${movie.title}${movie.year ? ` (${movie.year})` : ''}`;
-
-            this.status = UI.Status(UI.BRIGHT, UI.PRIMARY, '🎬 Scraping ', UI.R, label);
-
-            // 1. Resolve IMDB id and build URLs concurrently.
-            const slug = makeSlug(movie.germanTitle || movie.title);
-            const directUrl = `https://filmpalast.to/stream/${slug}`;
-
-            this.status.log(`${UI.DIM}Resolving IMDB id…${UI.R}`);
-            const imdbRaw = await TMDB.getMovieImdb(movie.id);
-            const imdbId = imdbRaw?.replace(/^tt/, '');
-            const moviedreamUrl = imdbId ? `https://moviedream.cx/film/${imdbId}/deutsch` : null;
-
-            this.status.log(`${UI.DIM}→ Filmpalast: ${directUrl}${UI.R}`);
-            if (moviedreamUrl) this.status.log(`${UI.DIM}→ Moviedream:  ${moviedreamUrl}${UI.R}`);
-
-            // 2. Fetch both sources in parallel.
-            const [filmpalastLinks, moviedreamLinks] = await Promise.all([
-                this._extractStreamsFromPage(directUrl, 'Filmpalast'),
-                moviedreamUrl ? this._extractStreamsFromPage(moviedreamUrl, 'Moviedream') : Promise.resolve([]),
-            ]);
-
-            let streamLinks = [...new Set([...filmpalastLinks, ...moviedreamLinks])];
-
-            // 3. Fall back to search when the direct page has no links.
-            if (streamLinks.length === 0) {
-                this.status.log(`${UI.YELLOW}No links on direct page – searching…${UI.R}`);
-
-                const searchTerms = [movie.germanTitle || movie.title, ...(query && query !== (movie.germanTitle || movie.title) ? [query] : [])];
-
-                let chosen = null;
-
-                for (const term of searchTerms) {
-                    this.status.log(`${UI.DIM}Trying search term: "${term}"${UI.R}`);
-                    const searchResults = await this._search(term);
-
-                    if (searchResults.length === 0) {
-                        this.status.log(`${UI.YELLOW}No results for "${term}"${UI.R}`);
-                        continue;
-                    }
-
-                    chosen = this._pickBestResult(searchResults, movie);
-
-                    if (!chosen) {
-                        if (searchResults.length === 1) {
-                            chosen = searchResults[0];
-                            this.status.log(`${UI.DIM}Auto-selected only result: "${chosen.title}"${UI.R}`);
-                        } else {
-                            this.status.done(false, '');
-                            const selection = await UI.menu(searchResults, (r) => r.title, `Multiple results for "${label}". Which film do you mean?`);
-                            chosen = selection[0] ?? null;
-                        }
-                    }
-
-                    if (chosen) break;
-                }
-
-                if (!chosen) {
-                    this.status.done(false, UI.RED, 'No result found');
-                    results.push({ movie: label, links: [] });
-                    this.status = null;
-                    continue;
-                }
-
-                this.status.log(`${UI.DIM}→ Chosen: ${chosen.title}${UI.R}`);
-                streamLinks = await this._extractStreamsFromPage(chosen.href, label);
-            }
-
-            if (streamLinks.length) {
-                this.status.done(true, '');
-                UI.moveUp(1);
-                for (const [i, link] of streamLinks.entries()) {
-                    const isLast = i === streamLinks.length - 1;
-                    UI.println(UI.DIM, isLast ? '└─ ' : '├─ ', UI.R, UI.SECONDARY, link);
-                }
-            } else {
-                this.status.done(false, UI.RED, 'No stream links found');
-            }
-
-            results.push({ movie: label, links: streamLinks });
-            this.status = null;
-        }
-
-        UI.println();
-        return results;
-    }
-}
-
-/* ─────────────────────────────────────────────
-   TvScraper
-───────────────────────────────────────────── */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * @typedef {{ id: number, name: string, episode_number: number, season: number }} Episode
+ * @param {Promise<any>} promise
+ * @param {AbortSignal} signal
+ * @returns {Promise<any>}
  */
+const abortRace = (promise, signal) => {
+    if (signal.aborted) return Promise.reject(new Error('aborted'));
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        }),
+    ]);
+};
 
-export class TvScraper extends Browser {
-    constructor() {
-        super();
-        /** @type {InstanceType<typeof import('./UI.js').default['Status']> | null} */
-        this.status = null;
-    }
+/**
+ * @param {string} proxy
+ * @param {number} [timeout]
+ * @returns {Promise<boolean>}
+ */
+async function CheckTorService(proxy, timeout = 1000) {
+    return new Promise((resolve) => {
+        const socket = net.connect(proxy);
+        let done = false;
 
-    /* ── Private helpers ── */
-
-    /** Attach a network sniffer and return a handle. */
-    _collectStreamLinks() {
-        const found = new Map();
-
-        const handler = (req) => {
-            const url = req.url();
-            if (PRIORITY.some((host) => url.includes(host))) found.set(url, true);
+        const finish = (value) => {
+            if (done) return;
+            done = true;
+            socket.destroy();
+            resolve(value);
         };
 
-        this.page.on('request', handler);
+        socket.on('connect', () => finish(true));
+        socket.on('error', () => finish(false));
+        socket.setTimeout(timeout, () => finish(false));
+    });
+}
 
-        return {
-            stop: () => this.page.off('request', handler),
-            links: () => [...found.keys()],
-        };
+export class MovieScraper {
+    /** @type {any} */
+    browser;
+    /** @type {any} */
+    page;
+
+    /** @type {{ tmdb?: string, imdb?: string, search_title?: string }} */
+    ctx;
+
+    constructor(ctx) {
+        this.ctx = ctx;
     }
 
-    /**
-     * Solve an ALTCHA widget if it appears before `deadline`.
-     *
-     * @param {number} deadline   Absolute timestamp (ms).
-     * @param {AbortSignal} signal
-     */
-    async _solveAltcha(deadline, signal) {
-        const sel = 'altcha-widget input[type="checkbox"]';
-        const remaining = () => Math.max(0, deadline - Date.now());
+    async init() {
+        const status = UI.Status('Fetching Movie ', JSON.stringify(this.ctx));
+        let movie = null;
+        if (this.ctx.tmdb) {
+            const url = `movie/${this.ctx.tmdb}?append_to_response=external_ids`;
+            status.log(`${UI.ANSI.dim}→ TMDB/${url}`);
+            movie = await TMDB.fetch(url);
+            // FIXME:
+        }
+        if (this.ctx.imdb) {
+            const url = `find/${this.ctx.imdb}?external_source=imdb_id`;
+            status.log(`${UI.ANSI.dim}→ TMDB/${url}`);
+            const res = await TMDB.fetch(url);
+            if (res.movie_results) {
+                movie = res.movie_results[0];
+                movie.imdb_id = this.ctx.imdb;
+            } else status.log(`${UI.ANSI.red}✗ IMDB ${this.ctx.imdb} not found`);
+        }
+        if (this.ctx.search_title) {
+            const url = `search/movie?query=${encodeURIComponent(this.ctx.search_title)}`;
+            status.log(`${UI.ANSI.dim}→ TMDB/${url}`);
+            const res = await TMDB.fetch(url);
+            if (res.results) {
+                status.log(`${UI.ANSI.dim}found: ${res.results.map((e) => e.title).join(', ')}`);
+                movie = res.results[0];
+                movie.imdb_id = await TMDB.getIMDB(movie.id, 'movie');
+            } else status.log(`${UI.ANSI.red}✗ No results for '${this.ctx.search_title}'`);
+        }
 
-        try {
-            await this.page.waitForSelector(sel, { timeout: remaining() });
-        } catch {
-            this.status?.log(`${UI.DIM}ALTCHA not required${UI.R}`);
+        if (!movie) {
+            status.done({ close: false, status: 'error' }, `Can't find Movie. tmdb: ${this.ctx.tmdb}  imdb: ${this.ctx.imdb}  Search: '${this.ctx.search_title}'`);
+            return;
+        }
+        status.done(
+            { time: false },
+            `Scraping Movie: ${UI.ANSI.primary}${movie.title} ${UI.ANSI.dim}(${movie.release_date?.split('-')[0]})${UI.ANSI.reset}${UI.ANSI.dim} tmdb: ${movie.id}  imdb: ${movie.imdb_id}`,
+        );
+
+        if (!CheckTorService(PROXY)) {
+            UI.red('Tor not running')();
             return;
         }
 
-        if (signal.aborted) return;
-
-        this.status?.log(`${UI.YELLOW}Solving ALTCHA…${UI.R}`);
-
-        await this.page.evaluate((s) => {
-            document.querySelector(s)?.scrollIntoView({ block: 'center' });
-        }, sel);
-
-        await sleep(1_000);
-
-        if (signal.aborted) return;
-
-        const box = await this.page.$(sel);
-        await box?.click();
-
-        try {
-            await this.page.waitForFunction(() => document.querySelector('altcha-widget .altcha')?.dataset.state === 'verified', { timeout: remaining(), polling: 400 });
-            if (!signal.aborted) this.status?.log(`${UI.GREEN}ALTCHA ✓${UI.R}`);
-        } catch {
-            this.status?.log(`${UI.YELLOW}ALTCHA not verified${UI.R}`);
-        }
-    }
-
-    /**
-     * Wait for Cloudflare Turnstile to complete before `deadline`.
-     *
-     * @param {number} deadline
-     */
-    async _waitForTurnstile(deadline) {
-        this.status?.log(`${UI.DIM}Waiting for Turnstile…${UI.R}`);
-        try {
-            await this.page.waitForFunction(
-                () => {
-                    const el = document.querySelector('input[name="cf-turnstile-response"]');
-                    return el && el.value.length > 0;
-                },
-                { timeout: Math.max(0, deadline - Date.now()), polling: 500 },
-            );
-            this.status?.log(`${UI.GREEN}Turnstile ✓${UI.R}`);
-        } catch {
-            this.status?.log(`${UI.YELLOW}Turnstile not detected${UI.R}`);
-        }
-    }
-
-    /**
-     * Dismiss the player-prepare modal (handles ALTCHA + Turnstile + submit).
-     *
-     * @param {{ timeout?: number, signal: AbortSignal }} options
-     * @returns {Promise<boolean>}  `true` if the modal was handled successfully.
-     */
-    async resolvePlayerModal({ timeout = 60_000, signal }) {
-        try {
-            await this.page.waitForSelector('#playerPrepareModal', {
-                visible: true,
-                timeout: 8_000,
-            });
-        } catch {
-            return true; // Modal not present – nothing to do.
-        }
-
-        if (signal.aborted) return false;
-
-        this.status?.log(`${UI.DIM}Modal detected${UI.R}`);
-        const deadline = Date.now() + timeout;
-
-        // ALTCHA
-        const altchaVisible = await this.page.evaluate(() => {
-            const el = document.querySelector('#player-prepare-altcha');
-            return el && el.style.display !== 'none' && el.offsetParent !== null;
+        UI.dim('Starting Browser')()();
+        const instance = await connect({
+            headless: true,
+            turnstile: false,
+            args: [`--proxy-server=${PROXY}`, '--no-sandbox', '--disable-setuid-sandbox'],
+            plugins: [StealthPlugin()],
         });
 
-        if (altchaVisible) {
-            await this._solveAltcha(deadline, signal);
-        } else {
-            this.status?.log(`${UI.DIM}ALTCHA not required${UI.R}`);
-        }
+        this.browser = instance.browser;
+        this.page = instance.page;
 
-        if (signal.aborted) return false;
-
-        // Turnstile
-        const turnstileDone = await this.page.evaluate(() => {
-            const el = document.querySelector('input[name="cf-turnstile-response"]');
-            return el && el.value.length > 0;
-        });
-
-        if (!turnstileDone) {
-            await this._waitForTurnstile(deadline);
-        } else {
-            this.status?.log(`${UI.GREEN}Turnstile ✓${UI.R}`);
-        }
-
-        if (signal.aborted) return false;
-
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-            this.status?.log(`${UI.RED}✗ Captcha timeout${UI.R}`);
-            return false;
-        }
-
-        try {
-            await this.page.waitForSelector('#player-prepare-form button[type="submit"]', { visible: true, timeout: remaining });
-            if (signal.aborted) return false;
-            await this.page.click('#player-prepare-form button[type="submit"]');
-            this.status?.log(`${UI.GREEN}Modal submitted ✓${UI.R}`);
-        } catch {
-            this.status?.log(`${UI.DIM}No submit button – continuing${UI.R}`);
-        }
-
-        return true;
+        await this.scrape(movie);
     }
 
     /**
-     * Capture stream links, running the modal resolver in parallel.
-     *
-     * @param {{ stop: () => void, links: () => string[] }} sniffer
+     * @param {any} movie
+     */
+    async scrape(movie) {
+        await Promise.all([this.moviedream(String(movie.imdb_id)), this.einschalten(String(movie.id)), this.filmpalast(movie)]);
+
+        await this.browser.close();
+    }
+
+    async moviedream(imdb) {
+        const status = UI.Status('Moviedream.cx');
+        const url = `https://moviedream.cx/film/${imdb.replace('tt', '')}/deutsch`;
+        status.log(`${UI.ANSI.dim}Opening new page`);
+        const page = await this.browser.newPage();
+
+        try {
+            status.log(`${UI.ANSI.dim}→ ${url}`);
+            await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 10000 });
+            const html = await page.content();
+            const links = findLinks(html);
+            status.done({}, 'Moviedream.cx\n   ', UI.ANSI.reset, UI.ANSI.secondary, links.join('\n   '));
+            return links;
+        } catch (e) {
+            status.done({ close: false, status: 'error' }, UI.ANSI.red, e.message);
+        } finally {
+            status.done({}, 'DONE');
+            await page.close().catch(() => {});
+        }
+    }
+
+    async einschalten(tmdb) {
+        const status = UI.Status('Einschalten.in');
+        const url = `https://einschalten.in/movies/${tmdb}`;
+        status.log(`${UI.ANSI.dim}Opening new page`);
+        const page = await this.browser.newPage();
+
+        try {
+            status.log(`${UI.ANSI.dim}→ ${url}`);
+            await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 10000 });
+            status.log(`${UI.ANSI.dim}Clicking play`);
+            await page.click('o-movie-player>div>div>button');
+            status.log(`${UI.ANSI.dim}Waiting for iframe`);
+            await page.waitForSelector('iframe');
+
+            const html = await page.content();
+            const links = findLinks(html);
+            status.done({}, 'Einschalten.in\n   ', UI.ANSI.reset, UI.ANSI.secondary, links.join('\n   '));
+            return links;
+        } catch (e) {
+            status.done({ close: false, status: 'error' }, UI.ANSI.red, e.message);
+        } finally {
+            status.done({}, 'DONE');
+            await page.close().catch(() => {});
+        }
+    }
+
+    /**
+     * @param {any} movie
+     * @param {boolean} [retry]
+     * @param {any} [status]
      * @returns {Promise<string[]>}
      */
+    async filmpalast(movie, retry = true, status = null) {
+        status = status ? status : UI.Status('Filmpalast.to');
+        const slug = makeSlug(movie.title);
+        let term;
+        const baseUrl = `https://filmpalast.to/stream/${slug}`;
+
+        try {
+            status.log(`${UI.ANSI.dim}→ ${baseUrl.slice(8)}`);
+            const response = await fetch(baseUrl, { dispatcher });
+            const links = [];
+            if (response.ok) {
+                const html = await response.text();
+                links.push(...findLinks(html));
+            }
+
+            if (retry && links.length === 0) {
+                status.log(`${UI.ANSI.yellow}Direct link not found`);
+                status.log(`${UI.ANSI.dim}→ filmpalast.to/autocomplete.php?term=${movie.title}`);
+
+                try {
+                    const autoRes = await fetch('https://filmpalast.to/autocomplete.php', {
+                        dispatcher,
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                        body: new URLSearchParams({ term: movie.title }),
+                    });
+                    if (!autoRes.ok) throw new Error(`HTTP ${autoRes.status}`);
+
+                    const json = await autoRes.json();
+                    const ranked = MovieScraper.#rankTitles(movie, json);
+
+                    if (ranked.length > 0) {
+                        const rest = ranked.length > 1 ? `${UI.ANSI.dim} [${ranked.slice(1).join(', ')}]` : '';
+                        status.log(`${UI.ANSI.green}✓ ${ranked[0]}${rest}`);
+                        return this.filmpalast({ ...movie, title: ranked[0] }, false, status);
+                    }
+                } catch (err) {
+                    status.log(`${UI.ANSI.red}✗ Autocomplete failed: ${err}`);
+                }
+
+                status.log(`${UI.ANSI.yellow}Autocomplete not found`);
+
+                try {
+                    term = movie.title.replace(/^\w+: /, '').trim();
+                    const searchUrl = `https://filmpalast.to/search/title/${encodeURIComponent(term)}`;
+                    status.log(`${UI.ANSI.dim}→ ${searchUrl.slice(8)}`);
+                    const searchRes = await fetch(searchUrl, { dispatcher });
+                    if (!searchRes.ok) throw new Error(`HTTP ${searchRes.status}`);
+
+                    const searchHtml = await searchRes.text();
+                    let searchLinks = findLinks(searchHtml, ['filmpalast.to/stream']);
+                    searchLinks = searchLinks.map((e) => e.replace(/^.+?filmpalast\.to\/stream\//, ''));
+                    const ranked = MovieScraper.#rankTitles(movie, searchLinks);
+
+                    if (ranked.length > 0) {
+                        const rest = ranked.length > 1 ? `${UI.ANSI.dim} [${ranked.slice(1).join(', ')}]` : '';
+                        status.log(`${UI.ANSI.green}✓ ${ranked[0]}${rest}`);
+                        return this.filmpalast({ ...movie, title: ranked[0] }, false, status);
+                    }
+                } catch (err) {
+                    status.log(`${UI.ANSI.red}✗ Search failed: ${err}`);
+                }
+
+                status.done({ close: false, status: 'error' }, `Can't find Movie. slug:'${slug}' term:'${term}'`);
+                return [];
+            }
+
+            status.done({ close: true }, 'Filmpalast.to\n   ', UI.ANSI.reset, UI.ANSI.secondary, links.join('\n   '));
+            return links;
+        } catch (err) {
+            status.done({ close: false, status: 'error' }, err);
+            return [];
+        }
+    }
+
+    /**
+     * @param {any} movie
+     * @param {string[]} titles
+     * @returns {string[]}
+     */
+    static #rankTitles(movie, titles) {
+        const words = (t) => new Set(t.toLowerCase().match(/\b\w+\b/g) ?? []);
+
+        return titles
+            .map((title) => {
+                const queryNorm = movie.title.toLowerCase().trim();
+                const titleNorm = title.toLowerCase().trim();
+
+                if (titleNorm === queryNorm) return { title, score: Infinity };
+
+                const s1 = words(movie.title);
+                const s2 = words(title);
+                const intersection = [...s1].filter((w) => s2.has(w));
+                const union = new Set([...s1, ...s2]);
+                const jaccard = union.size ? intersection.length / union.size : 0;
+
+                const prefixBonus = titleNorm.startsWith(queryNorm) || queryNorm.startsWith(titleNorm) ? 0.3 : 0;
+                const lengthPenalty = s2.size < s1.size ? 0.2 : 0;
+
+                return { title, score: jaccard + prefixBonus - lengthPenalty };
+            })
+            .sort((a, b) => b.score - a.score)
+            .map((e) => e.title);
+    }
+}
+
+export class TvScraper {
+    /** @type {any} */
+    browser;
+    /** @type {any} */
+    page;
+    /** @type {any} */
+    status;
+
+    /** @type {{ tmdb?: string, imdb?: string, search_title?: string, seasons: Record<number, number[]>, episodes?: { s: number, e: number }[] }} */
+    ctx;
+
+    constructor(ctx) {
+        ctx.episodes = Object.entries(ctx.seasons).flatMap(([s, arr]) => arr.map((e) => ({ s: Number(s), e })));
+        this.ctx = ctx;
+    }
+
+    async init() {
+        const status = UI.Status('Fetching Series ', JSON.stringify({ tmdb: this.ctx.tmdb, imdb: this.ctx.imdb, search_title: this.ctx.search_title }));
+        let tv = null;
+        let episodes = new Set(this.ctx.episodes);
+        if (this.ctx.search_title) {
+            const url = `search/tv?query=${encodeURIComponent(this.ctx.search_title)}`;
+            status.log(`${UI.ANSI.dim}→ TMDB/${url}`);
+            const res = await TMDB.fetch(url);
+            if (res.results) {
+                status.log(`${UI.ANSI.dim}found: ${res.results.map((e) => e.name).join(', ')}`);
+                tv = res.results[0];
+                tv.imdb_id = await TMDB.getIMDB(tv.id, 'tv');
+            } else status.log(`${UI.ANSI.red}✗ No results for '${this.ctx.search_title}'`);
+        }
+        if (this.ctx.tmdb) {
+            const url = `tv/${this.ctx.tmdb}?append_to_response=external_ids`;
+            status.log(`${UI.ANSI.dim}→ TMDB/${url}`);
+            tv = await TMDB.fetch(url);
+            tv.imdb_id = tv.external_ids?.imdb_id;
+        }
+        if (this.ctx.imdb) {
+            const url = `find/${this.ctx.imdb}?external_source=imdb_id`;
+            status.log(`${UI.ANSI.dim}→ TMDB/${url}`);
+            const res = await TMDB.fetch(url);
+            if (res.tv_results?.length) tv = Object.assign(res.tv_results[0], { imdb_id: this.ctx.imdb });
+            else if (res.tv_season_results?.length) {
+                console.log('SE', res.tv_season_results);
+                const url = `tv/${res.tv_season_results[0].id}?append_to_response=external_ids`;
+                status.log(`${UI.ANSI.dim}→ TMDB/${url}`);
+                tv = await TMDB.fetch(url);
+            } else if (res.tv_episode_results?.length) {
+                const ep = res.tv_episode_results[0];
+                episodes.add({ s: ep.season_number, e: ep.episode_number });
+                const url = `tv/${ep.show_id}?append_to_response=external_ids`;
+                status.log(`${UI.ANSI.dim}→ TMDB/${url}`);
+                tv = await TMDB.fetch(url);
+            }
+            if (!res.tv_results && !res.tv_season_results && !res.tv_episode_results) status.log(`${UI.ANSI.red}✗ IMDB ${this.ctx.imdb} not found`);
+        }
+        if (!tv) {
+            status.done({ close: false, status: 'error' }, `Can't find TV. tmdb: ${this.ctx.tmdb}  imdb: ${this.ctx.imdb}  Search: '${this.ctx.search_title}'`);
+            return;
+        }
+        const year = (tv.first_air_date || '').split('-')[0];
+        status.done({ time: false }, `Scraping TV: ${UI.ANSI.primary}${tv.name} ${UI.ANSI.dim}(${year})${UI.ANSI.reset}${UI.ANSI.dim} tmdb: ${tv.id}  imdb: ${tv.external_ids.imdb_id}`);
+
+        if (!CheckTorService(PROXY)) {
+            UI.red('Tor not running')();
+            return;
+        }
+
+        UI.dim('Starting Browser... ');
+        const instance = await connect({
+            headless: false,
+            turnstile: true,
+            args: [`--proxy-server=${PROXY}`, '--no-sandbox', '--disable-setuid-sandbox', '--window-size=80,60'],
+            plugins: [StealthPlugin()],
+        });
+        UI.green('✓ ready')()();
+
+        this.browser = instance.browser;
+        this.page = instance.page;
+
+        try {
+            await this.scrape(tv, Array.from(episodes));
+        } catch (e) {
+            console.error(e);
+        }
+        StatusManager.unregisterAll();
+        await this.browser.close();
+    }
+
+    /**
+     * @param {any} tv
+     * @param {{ s: number, e: number }[]} episodes
+     */
+    async scrape(tv, episodes) {
+        this.status = UI.Status('Scraping s.to');
+        let slug = makeSlug(tv.name);
+
+        const probeUrl = `https://s.to/serie/${slug}/staffel-${episodes[0].s}/episode-${episodes[0].e}`;
+
+        this.status.log(`${UI.ANSI.dim}→ ${probeUrl}`);
+        // const probe = await this.page.goto(probeUrl);
+        const probe = await fetch(probeUrl, { dispatcher });
+
+        if (!probe?.ok) {
+            this.status.log(`${UI.ANSI.yellow}Direct URL not found – searching…`);
+            const picked = await this.#search(tv.name);
+            if (!picked?.slug) {
+                this.status.done({ close: false, status: 'error' }, 'Nichts gefunden ', tv.name);
+                return [];
+            }
+            slug = picked.slug;
+        }
+
+        this.status.done({}, 'Scraping ', UI.ANSI.reset, UI.ANSI.primary, `https://s.to/serie/${slug}`);
+
+        for (const [idx, ep] of episodes.entries()) {
+            const pad = (n) => String(n).padStart(2, '0');
+            const label = `S${pad(ep.s)}E${pad(ep.e)}`;
+            const url = `https://s.to/serie/${slug}/staffel-${ep.s}/episode-${ep.e}`;
+
+            this.status = UI.Status(UI.ANSI.primary, label, UI.ANSI.red, UI.ANSI.secondary, ` [${idx + 1}/${episodes.length}] `);
+
+            this.status.log(`${UI.ANSI.dim}→ ${url}`);
+            this.status.log(`${UI.ANSI.dim}Loading page…`);
+
+            const collectStreamLinks = () => {
+                const found = new Map();
+
+                const handler = (req) => {
+                    const url = req.url();
+                    try {
+                        const { hostname } = new URL(url);
+                        if (LINKS.some((host) => hostname === host || hostname.endsWith(`.${host}`))) {
+                            found.set(url, true);
+                        }
+                    } catch {}
+                };
+
+                this.page.on('request', handler);
+
+                return {
+                    stop: () => this.page.off('request', handler),
+                    links: () => [...found.keys()],
+                };
+            };
+
+            const sniffer = collectStreamLinks();
+            const results = [];
+
+            try {
+                const found = await this.page.goto(url);
+
+                if (!found) {
+                    this.status.log(`${UI.ANSI.red}✗ 404 – page not found`);
+                    this.status.done({ close: false }, UI.ANSI.red, 'Failed');
+                    // results.push({ season: ep.s, episode: ep.e, url, status: '404' });
+                    continue;
+                }
+
+                this.status.log(`${UI.ANSI.dim}Waiting for stream links…`);
+                const links = await this._captureStreams(sniffer);
+                this.status.log(`${UI.ANSI.dim}Links found…`);
+                results.push(...links);
+                // UI.println(UI.ANSI.green, '✔ ', UI.ANSI.primary, label, ' ', UI.ANSI.secondary, firstLink, '  ', UI.ANSI.reset, ep.name);
+            } finally {
+                // Always stop the listener – prevents cross-episode request pollution.
+                sniffer.stop();
+                // status.done({}, 'Moviedream.cx\n   ', UI.ANSI.reset, UI.ANSI.secondary, links.join('\n   '));
+                this.status.done({}, UI.ANSI.primary, label, ' ', UI.ANSI.secondary, results[0], '  ');
+            }
+        }
+
+        this.page.close();
+    }
+
+    /** @param {string} query */
+    async #search(query) {
+        const url = `https://s.to/suche?term=${encodeURIComponent(query)}&tab=shows`;
+        this.status.log(`${UI.ANSI.dim}→ ${url}`);
+        await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+        const results = await this.page.evaluate(() => {
+            const group = document.querySelector('[data-group="shows"]');
+            if (!group) return [];
+            return [...group.querySelectorAll('.cover-card')]
+                .map((card) => {
+                    const anchor = card.closest('a[href]') ?? card.querySelector('a[href]');
+                    const href = anchor?.getAttribute('href') ?? null;
+                    const title = card.querySelector('.show-title')?.textContent.trim() || card.querySelector('img')?.alt || '';
+                    const slug = href ? href.replace(/^\/(serie|filme)\//, '') : null;
+                    return { title, slug };
+                })
+                .filter((r) => r.slug);
+        });
+
+        if (!results.length) {
+            this.status.log(`${UI.ANSI.red}✗ No search results`);
+            return null;
+        }
+
+        // const chosen = await UI.menu(results, (o) => o.title, `Which show do you mean? ${UI.DIM}(${results.length} results)`);
+
+        return results.length ? { title: results[0].title, slug: results[0].slug } : null;
+    }
+
+    /** @param {any} sniffer */
     async _captureStreams(sniffer) {
         const TOTAL_TIMEOUT = 15_000;
         const POLL = 200;
 
         const controller = new AbortController();
-
-        this.status?.log(`${UI.DIM}Waiting for stream links…${UI.R}`);
 
         // Run the modal resolver concurrently; abort it as soon as we have links.
         const modalDone = this.resolvePlayerModal({
@@ -436,134 +564,145 @@ export class TvScraper extends Browser {
     }
 
     /**
-     * Search s.to and let the user pick the right show.
-     *
-     * @param {string} query
-     * @returns {Promise<{ title: string, slug: string } | null>}
+     * @param {{ timeout?: number, signal?: AbortSignal }} [opts]
      */
-    async _search(query) {
-        const url = `https://s.to/suche?term=${encodeURIComponent(query)}&tab=shows`;
-        UI.println(UI.DIM, `│ Search → ${url}`);
-        await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-
-        const results = await this.page.evaluate(() => {
-            const group = document.querySelector('[data-group="shows"]');
-            if (!group) return [];
-            return [...group.querySelectorAll('.cover-card')]
-                .map((card) => {
-                    const anchor = card.closest('a[href]') ?? card.querySelector('a[href]');
-                    const href = anchor?.getAttribute('href') ?? null;
-                    const title = card.querySelector('.show-title')?.textContent.trim() || card.querySelector('img')?.alt || '';
-                    const slug = href ? href.replace(/^\/(serie|filme)\//, '') : null;
-                    return { title, slug };
-                })
-                .filter((r) => r.slug);
-        });
-
-        if (!results.length) {
-            UI.println(UI.RED, '│ ✗ No search results');
-            return null;
+    async resolvePlayerModal({ timeout = 60_000, signal = new AbortController().signal } = {}) {
+        try {
+            await abortRace(
+                this.page.waitForSelector('#playerPrepareModal', { visible: true, timeout: 8_000 }),
+                signal,
+            );
+        } catch {
+            return true; // Modal not present – nothing to do.
         }
 
-        const chosen = await UI.menu(results, (o) => o.title, `Which show do you mean? ${UI.DIM}(${results.length} results)`);
+        if (signal.aborted) return false;
 
-        return chosen.length ? { title: chosen[0].title, slug: chosen[0].slug } : null;
+        this.status.log(`Captures detected!`);
+        const deadline = Date.now() + timeout;
+
+        // ALTCHA
+        const altchaVisible = await this.page.evaluate(() => {
+            const el = document.querySelector('#player-prepare-altcha');
+            return el && el.style.display !== 'none' && el.offsetParent !== null;
+        });
+
+        if (altchaVisible) {
+            await this._solveAltcha(deadline, signal);
+        } else {
+            this.status.log(`${UI.ANSI.dim}ALTCHA not required`);
+        }
+
+        if (signal.aborted) return false;
+
+        // Turnstile
+        const turnstileDone = await this.page.evaluate(() => {
+            const el = document.querySelector('input[name="cf-turnstile-response"]');
+            return el && el.value.length > 0;
+        });
+
+        if (!turnstileDone) {
+            await this._waitForTurnstile(deadline, signal);
+        } else {
+            this.status.log(`${UI.ANSI.green}Turnstile ✓`);
+        }
+
+        if (signal.aborted) return false;
+
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+            this.status.log(`${UI.ANSI.red}✗ Captcha timeout`);
+            return false;
+        }
+
+        try {
+            await this.page.waitForSelector('#player-prepare-form button[type="submit"]', { visible: true, timeout: remaining });
+            if (signal.aborted) return false;
+            await this.page.click('#player-prepare-form button[type="submit"]');
+            this.status.log(`${UI.ANSI.green}Captures submitted ✓`);
+        } catch {
+            this.status.log(`${UI.ANSI.dim}No submit button – continuing`);
+        }
+
+        return true;
     }
 
     /**
-     * Scrape stream links for every episode in `show`.
-     *
-     * @param {{
-     *   name: string,
-     *   first_air_date?: string,
-     *   episodes: Episode[],
-     * }} show
-     * @returns {Promise<Array<{
-     *   season: number,
-     *   episode: number,
-     *   url: string,
-     *   status: 'ok' | '404',
-     *   links?: string[],
-     * }>>}
+     * @param {number} deadline
+     * @param {AbortSignal} signal
      */
-    async scrape(show) {
-        const year = show.first_air_date?.slice(0, 4) ?? '';
+    async _solveAltcha(deadline, signal) {
+        const sel = 'altcha-widget input[type="checkbox"]';
+        const remaining = () => Math.max(0, deadline - Date.now());
 
-        // ── Setup phase ──────────────────────────────────────────
-        const setupStatus = UI.Status(UI.BRIGHT, UI.PRIMARY, 'Scraping ', UI.R, show.name, ...(year ? [UI.DIM, ` (${year})`, UI.R] : []));
-
-        setupStatus.log(UI.DIM, 'Starting browser…');
-        await this.init();
-        setupStatus.replace(UI.GREEN, '✓ Browser ready');
-
-        let slug = makeSlug(show.name);
-        const probe = show.episodes[0];
-        const probeUrl = `https://s.to/serie/${slug}/staffel-${probe.season}/episode-${probe.episode_number}`;
-
-        setupStatus.log(UI.DIM, `Probe → ${probeUrl}`);
-        const probeOk = await this.goto(probeUrl);
-
-        if (!probeOk) {
-            setupStatus.log(UI.YELLOW, 'Direct URL not found – searching…');
-            const picked = await this._search(show.name);
-
-            if (!picked) {
-                setupStatus.log(UI.RED, '✗ No result – aborting.');
-                setupStatus.done(false, UI.RED, 'Setup failed');
-                return [];
-            }
-
-            slug = picked.slug;
-            setupStatus.log(UI.GREEN, `✓ Slug: ${slug}`);
-        } else {
-            setupStatus.log(UI.GREEN, `✓ Slug: ${slug}`);
+        try {
+            await abortRace(this.page.waitForSelector(sel, { timeout: remaining() }), signal);
+        } catch {
+            this.status.log(`${UI.ANSI.dim}ALTCHA not required`);
+            return;
         }
 
-        setupStatus.done(true, '');
+        if (signal.aborted) return;
 
-        // ── Episode phase ────────────────────────────────────────
-        const results = [];
-        const total = show.episodes.length;
+        this.status.log(`${UI.ANSI.dim}Solving ALTCHA Capture…`);
 
-        for (const [idx, ep] of show.episodes.entries()) {
-            const pad = (n) => String(n).padStart(2, '0');
-            const label = `S${pad(ep.season)}E${pad(ep.episode_number)}`;
-            const url = `https://s.to/serie/${slug}/staffel-${ep.season}/episode-${ep.episode_number}`;
+        const box = await this.page.$(sel);
+        await box?.click();
 
-            this.status = UI.Status(UI.BRIGHT, UI.PRIMARY, label, UI.R, UI.DIM, ` [${idx + 1}/${total}] `, UI.R, ep.name);
-
-            this.status.log(`${UI.DIM}➜ ${url}`);
-            this.status.log(`${UI.DIM}Loading page…`);
-
-            const sniffer = this._collectStreamLinks();
-
-            try {
-                const found = await this.goto(url);
-
-                if (!found) {
-                    this.status.log(`${UI.RED}✗ 404 – page not found`);
-                    this.status.done(false, UI.RED, 'Failed');
-                    results.push({ season: ep.season, episode: ep.episode_number, url, status: '404' });
-                    continue;
-                }
-
-                this.status.log(`${UI.DIM}Waiting for stream links…`);
-                const links = await this._captureStreams(sniffer);
-                const firstLink = links[0] ?? `${UI.RED}✗ no link found`;
-
-                this.status.cleanup();
-                UI.println(UI.GREEN, '✔ ', UI.PRIMARY, label, ' ', UI.SECONDARY, firstLink, '  ', UI.R, ep.name);
-
-                results.push({ season: ep.season, episode: ep.episode_number, url, status: 'ok', links });
-            } finally {
-                // Always stop the listener – prevents cross-episode request pollution.
-                sniffer.stop();
-                this.status = null;
-            }
+        try {
+            await abortRace(
+                this.page.waitForFunction(
+                    () => {
+                        const el = document.querySelector('altcha-widget .altcha');
+                        return el && el.dataset.state === 'verified';
+                    },
+                    { timeout: remaining(), polling: 400 },
+                ),
+                signal,
+            );
+            if (!signal.aborted) this.status.log(`${UI.ANSI.green}ALTCHA ✓`);
+        } catch {
+            this.status.log(`${UI.ANSI.yellow}ALTCHA not verified`);
         }
+    }
 
-        UI.println();
-        await this.minimize();
-        return results;
+    /**
+     * @param {number} deadline
+     * @param {AbortSignal} signal
+     */
+    async _waitForTurnstile(deadline, signal) {
+        this.status.log(`${UI.ANSI.dim}Solving Turnstile…`);
+        try {
+            await abortRace(
+                this.page.waitForFunction(
+                    () => {
+                        const el = document.querySelector('input[name="cf-turnstile-response"]');
+                        return el && el.value.length > 0;
+                    },
+                    { timeout: Math.max(0, deadline - Date.now()), polling: 500 },
+                ),
+                signal,
+            );
+            this.status.log(`${UI.ANSI.green}Turnstile ✓`);
+        } catch {
+            this.status.log(`${UI.ANSI.yellow}Turnstile not detected`);
+        }
     }
 }
+
+// Interstellar
+// TMDB: 157336
+// IMDB: tt0816692
+// new MovieScraper({ tmdb: '157336' }).init();
+// new MovieScraper({ imdb: 'tt0816692' }).init();
+// new MovieScraper({ search_title: 'Iron Man 3' }).init();
+// new MovieScraper({ search_title: 'Age of Ultron' }).init();
+
+// Doctor Who
+// TMDB: 57243.    S10E1:
+// IMDB: tt0436992 S10E1: tt5848216
+// new TvScraper({ tmdb: '57243', seasons: { 10: [1, 2, 3, 4, 5, 6, 7, 8, 9] } }).init();
+// new TvScraper({ imdb: 'tt5848216' }).init();
+// new TvScraper({ search_title: 'Doctor Who' }).init();
+
+// new TvScraper({ tmdb: '60625' }).init();
